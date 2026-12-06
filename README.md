@@ -6,34 +6,31 @@
 
 ## 安装
 
-**macOS / Linux / Windows Git Bash：**
+用 [Skills CLI](https://skills.sh) 安装：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Arshdelight/roundtable-discussion-skill/main/install.sh | bash
+npx skills add Arshdelight/roundtable-discussion-skill
 ```
 
-**Windows PowerShell：**
+需要 Node.js。不加 `-g` 时装到当前项目：skill 放在 `.agents/skills/roundtable-discussion`，并链接到 CLI 在本机识别到的 AI 助手的 skills 目录。常用选项：
 
-```powershell
-irm https://raw.githubusercontent.com/Arshdelight/roundtable-discussion-skill/main/install.ps1 | iex
+| 选项 | 作用 |
+|---|---|
+| `-g` | 装到用户级（`~/.agents/skills/`），所有项目可用 |
+| `-y` | 跳过确认提示 |
+| `-a <agent>` | 只链接到指定的助手，如 `-a zcode` |
+| `-l` | 只列出仓库里的 skill，不安装 |
+
+更新和卸载也用它（用户级安装的加 `-g`）：
+
+```bash
+npx skills update                          # 更新
+npx skills remove roundtable-discussion    # 卸载
 ```
 
-安装脚本需要 `git`。它默认把 skill 装到 `~/.agents/skills/roundtable-discussion`，并在 `~/.cache/roundtable-discussion-skill` 留一份仓库浅克隆缓存。
+CLI 通过 HTTPS 克隆 GitHub 仓库。网络不稳时会报 `SKILLS_GIT_CLONE_FAILED`，或者在更新时报 `Failed to check for deleted skills`，重试即可。
 
 skill 自带的两个脚本只用 Python 标准库，需要 `python` 在 PATH 里。
-
-### 安装到指定目录
-
-不同工具读取的 skills 目录不同。bash 用 `--target` 指定；PowerShell 先把脚本存成文件，再用 `-Target` 指定：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Arshdelight/roundtable-discussion-skill/main/install.sh | bash -s -- --target ~/.zcode/skills
-```
-
-```powershell
-irm https://raw.githubusercontent.com/Arshdelight/roundtable-discussion-skill/main/install.ps1 -OutFile "$env:TEMP\roundtable-discussion-install.ps1"
-& "$env:TEMP\roundtable-discussion-install.ps1" -Target "$HOME\.zcode\skills"
-```
 
 ### 手动安装
 
@@ -86,7 +83,7 @@ cp -R roundtable-discussion-skill/skills/roundtable-discussion ~/.agents/skills/
 | 追加会议总结 | `discussion_write.py --file F --summary --by 几号 --stdin` |
 | 只读会议总结 | `discussion_read.py --file F --summary` |
 
-`scripts/` 在安装后位于 `~/.agents/skills/roundtable-discussion/scripts/`。
+`scripts/` 在安装后位于 skill 目录下的 `scripts/`。
 
 ## 写入规则
 
@@ -109,8 +106,9 @@ cp -R roundtable-discussion-skill/skills/roundtable-discussion ~/.agents/skills/
 
 ## 已验证的范围
 
-2026-12-06 在 Windows（10.0.26300）、Python 3.12.10、Git Bash、ZCode 上实测通过：
+2026-12-06 在 Windows（10.0.26300）、Python 3.12.10、Git Bash、ZCode、Skills CLI 1.10.1 上实测通过：
 
+- 用 Skills CLI 做了一次项目级的安装、列表、更新、卸载。
 - 7 个子 agent 并行写同一轮，3 轮共 21 条发言，没有写入冲突，没有一行损坏。
 - 30 个进程同时写同一个文件，30 条全部完整。同一编号同一轮 20 个进程并发，只成功 1 条。持锁进程被杀后，等待的进程随即写入成功。
 - 用消息唤醒同一批子 agent 连开 3 轮；由一位参与者写会议总结。
@@ -118,43 +116,32 @@ cp -R roundtable-discussion-skill/skills/roundtable-discussion ~/.agents/skills/
 
 没有实测：
 
-- 「仅结尾参考」和「只看汇报」两种方式的完整会议。
+- 用 `-g` 装到用户级。
+- 「仅结尾参考」和「只看汇报」两种旁观方式的完整会议。
 - 第 2 轮起不能续聊、每轮重新派发新 agent 的路径。
 - 靠参与者反馈的「是否需要下一轮」提前结束（那次实测里助手事先宣告了最后一轮）。
-- macOS、Linux 上的安装脚本和文件锁。
+- macOS、Linux 上的文件锁。
 - ZCode 以外的 AI 助手。
 
 用量参考：那次 7 人 3 轮的实测里，每个子 agent 每轮报出的用量在 8 万到 15 万 token 之间，三轮约 9 分钟（ZCode 的用量统计，只能当估算）。
 
-## 更新
+## 相关链接
 
-重新运行同一条安装命令即可，脚本会拉取最新的 `main` 并覆盖本地副本。本地改过已安装的 skill 的话，更新会覆盖你的修改。
-
-锁定某个版本：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Arshdelight/roundtable-discussion-skill/main/install.sh | bash -s -- --ref v1.0.0
-```
-
-## 卸载
-
-```bash
-rm -rf ~/.agents/skills/roundtable-discussion
-```
+- 手把手的实践（装工具、一句话开盘、逐轮跟会、取走总结）：[让几个 AI agent 分角度讨论一个议题，并拿到会议总结](https://practihub.com/u/liz/ai-agents-roundtable-discussion)
+- Skills CLI 上的页面：[skills.sh/arshdelight/roundtable-discussion-skill](https://www.skills.sh/arshdelight/roundtable-discussion-skill/roundtable-discussion)
 
 ## 仓库结构
 
 ```
 roundtable-discussion-skill/
 ├── skills/
-│   └── roundtable-discussion/        # skill 本体（安装时复制的就是这个文件夹）
+│   └── roundtable-discussion/        # skill 本体
 │       ├── SKILL.md                  # 主办流程、旁观方式、提示词模板
 │       └── scripts/
 │           ├── discussion_write.py   # 建文件、写发言、写会议总结
 │           └── discussion_read.py    # 按轮读发言、看状态、读总结
-├── install.sh                        # 安装/更新脚本（bash）
-├── install.ps1                       # 安装/更新脚本（PowerShell）
-├── VERSION                           # 当前版本号（与 git tag 对应）
+├── .gitattributes                    # 统一 LF 行尾
+├── LICENSE
 └── README.md
 ```
 
