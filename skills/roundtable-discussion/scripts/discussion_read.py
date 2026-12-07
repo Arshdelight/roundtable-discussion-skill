@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""讨论文件的读取脚本：按轮读发言、看会议状态、读会议总结。
+"""消息流的读取脚本：按游标读新消息、看状态、读会议总结。
 
 用法（几种读法选一个；一个都不选就等于 --status）：
-    python discussion_read.py --file F --round n     读第 n 轮的发言
-    python discussion_read.py --file F --last        读最新一轮
-    python discussion_read.py --file F --upto n      读第 1 到 n 轮
-    python discussion_read.py --file F --all         读开头信息 + 全部发言
-    python discussion_read.py --file F --status      看会议状态（当前轮数、每轮谁发言了）
-    python discussion_read.py --file F --summary     只读会议总结
+    python discussion_read.py --file F --from a     读坐标 a 之后的消息，末尾给出新坐标 b
+    python discussion_read.py --file F --all        读开头信息 + 全部消息
+    python discussion_read.py --file F --status     看状态（条数/上限、每位条数）
+    python discussion_read.py --file F --summary    只读会议总结
 
-退出码：0 成功（要读的那一轮还没有发言也算成功，会明确提示）；1 文件不存在或读不了。
+坐标就是消息的编号。--from a 没有新消息时，坐标仍是 a；有新消息时返回末尾编号 b，
+下次再读就用 b。参会者各自记住自己的坐标，只读自己没读过的。
+
+退出码：0 成功；1 文件不存在或读不了。
 """
 
 import argparse
@@ -21,10 +22,11 @@ from contextlib import contextmanager
 
 # 和 discussion_write.py 约定好的行格式
 ENTRY_RE = re.compile(
-    r'^- \*\*\[R(\d+) \| ([^|\]\n]+?) \| (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\*\* (.*)$'
+    r'^- \*\*\[#(\d+) \| ([^|\]\n]+?) \| (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\*\* (.*)$'
 )
-SUMMARY_START_RE = re.compile(r'^<!-- summary:after-round=(\d+) -->$')
+SUMMARY_START_RE = re.compile(r'^<!-- summary:after-count=(\d+) -->$')
 SUMMARY_END = '<!-- /summary -->'
+CAP_RE = re.compile(r'^- 总条数上限：(\d+)$', re.M)
 
 
 class Parser(argparse.ArgumentParser):
@@ -100,7 +102,7 @@ def read_quietly(path):
 
 
 def parse(text):
-    """解析出全部发言：[(轮次, 发言者, 时间, 内容), ...]。会议总结块里的行不算发言。"""
+    """解析出全部消息：[(编号, 发言者, 时间, 内容), ...]。会议总结块里的行不算消息。"""
     entries = []
     in_summary = False
     for line in text.split('\n'):
@@ -120,14 +122,14 @@ def parse(text):
 def last_summary(text):
     """最后一份会议总结的正文；还没写过总结就返回 None。"""
     blocks = re.findall(
-        r'^<!-- summary:after-round=\d+ -->\n(.*?)\n?<!-- /summary -->',
+        r'^<!-- summary:after-count=\d+ -->\n(.*?)\n?<!-- /summary -->',
         text, flags=re.S | re.M,
     )
     return blocks[-1].strip('\n') if blocks else None
 
 
 def preamble(text):
-    """第一条发言之前的非空行：标题、议题、参与者这些开头信息。"""
+    """第一条消息之前的非空行：标题、议题、参与者、上限这些开头信息。"""
     lines = []
     for line in text.split('\n'):
         if ENTRY_RE.match(line) or SUMMARY_START_RE.match(line):
@@ -137,43 +139,46 @@ def preamble(text):
     return lines
 
 
-def format_round(number, items, title=None):
-    lines = [f'== {title or f"第 {number} 轮"} · {len(items)} 条发言 ==']
-    for speaker, stamp, content in items:
-        # 写入时换行被压成了 <br>，这里还原；续行缩进，免得被看成新的发言
-        first, *rest = content.replace('<br>', '\n').split('\n')
-        lines.append(f'[{stamp[5:16]}] {speaker}：{first}')  # 只显示 月-日 时:分
-        lines.extend('    ' + x for x in rest)
-    return '\n'.join(lines)
+def format_message(number, speaker, stamp, content):
+    # 写入时换行被压成了 <br>，这里还原；续行缩进，免得被看成新的消息
+    first, *rest = content.replace('<br>', '\n').split('\n')
+    lines = [f'[#{number} | {stamp[5:16]}] {speaker}：{first}']  # 只显示 月-日 时:分
+    lines.extend('    ' + x for x in rest)
+    return lines
 
 
-def print_status(text, rounds):
+def print_status(text, entries):
     topic = re.search(r'^- 议题：(.*)$', text, flags=re.M)
+    cap = re.search(CAP_RE, text)
     print(f'议题：{topic.group(1) if topic else "（未填写）"}')
-    current = max(rounds, default=0)
-    if current == 0:
-        print('当前轮数：0（还没有人发言，只能写第 1 轮）')
+    count = len(entries)
+    if cap:
+        print(f'消息条数：{count} / 上限 {cap.group(1)}')
     else:
-        print(f'当前轮数：{current}（可以写第 {current} 或第 {current + 1} 轮）')
-    for number in sorted(rounds):
-        names = [speaker for speaker, _, _ in rounds[number]]
-        print(f'第 {number} 轮（{len(names)} 人）：' + '、'.join(names))
-    blocks = re.findall(r'^<!-- summary:after-round=(\d+) -->$', text, flags=re.M)
-    if blocks:
-        print(f'会议总结：已有 {len(blocks)} 份，最新一份截至第 {blocks[-1]} 轮（用 --summary 读）')
+        print(f'消息条数：{count}')
+    if entries:
+        per = {}
+        for _, speaker, _, _ in entries:
+            per[speaker] = per.get(speaker, 0) + 1
+        print('发言：' + '、'.join(f'{s}×{c}' for s, c in per.items()))
+        print(f'当前坐标（最后一条）：#{entries[-1][0]}')
+    else:
+        print('还没有任何消息。')
+    marks = re.findall(r'^<!-- summary:after-count=(\d+) -->$', text, flags=re.M)
+    if marks:
+        print(f'会议总结：已有 {len(marks)} 份，最新一份截至 #{marks[-1]}（用 --summary 读）')
     else:
         print('会议总结：还没有')
 
 
 def build_parser():
-    p = Parser(description='讨论文件的读取脚本：按轮读发言、看会议状态、读会议总结。')
-    p.add_argument('--file', required=True, help='讨论文件路径')
+    p = Parser(description='消息流的读取脚本：按游标读新消息、看状态、读会议总结。')
+    p.add_argument('--file', required=True, help='消息流文件路径')
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument('--round', type=int, help='读第 n 轮')
-    mode.add_argument('--last', action='store_true', help='读最新一轮')
-    mode.add_argument('--upto', type=int, metavar='n', help='读第 1 到 n 轮')
-    mode.add_argument('--all', action='store_true', dest='read_all', help='读开头信息和全部发言')
-    mode.add_argument('--status', action='store_true', help='看会议状态')
+    mode.add_argument('--from', type=int, metavar='a', dest='from_cursor',
+                      help='读坐标 a 之后的消息，末尾给出新坐标 b（参会者用这个）')
+    mode.add_argument('--all', action='store_true', dest='read_all', help='读开头信息和全部消息')
+    mode.add_argument('--status', action='store_true', help='看状态')
     mode.add_argument('--summary', action='store_true', help='只读会议总结')
     return p
 
@@ -182,16 +187,13 @@ def main():
     setup_io()
     args = build_parser().parse_args()
     if not os.path.exists(args.file):
-        sys.exit(f'错误：找不到讨论文件 {args.file}')
+        sys.exit(f'错误：找不到消息流文件 {args.file}')
     try:
         text = read_quietly(args.file)
     except (OSError, ValueError) as e:
         sys.exit(f'错误：{e}')
 
-    rounds = {}
-    for number, speaker, stamp, content in parse(text):
-        rounds.setdefault(number, []).append((speaker, stamp, content))
-    current = max(rounds, default=0)
+    entries = parse(text)
 
     if args.summary:
         summary = last_summary(text)
@@ -199,26 +201,19 @@ def main():
     elif args.read_all:
         for line in preamble(text):
             print(line)
-        for number in sorted(rounds):
-            print(format_round(number, rounds[number]))
-    elif args.upto is not None:
-        numbers = [n for n in sorted(rounds) if n <= args.upto]
-        if not numbers:
-            print(f'第 1 到 {args.upto} 轮还没有任何发言。')
-        for number in numbers:
-            print(format_round(number, rounds[number]))
-    elif args.last:
-        if current == 0:
-            print('还没有任何发言。')
+        for number, speaker, stamp, content in entries:
+            print('\n'.join(format_message(number, speaker, stamp, content)))
+    elif args.from_cursor is not None:
+        a = args.from_cursor
+        newer = [e for e in entries if e[0] > a]
+        if not newer:
+            print(f'没有 #{a} 之后的新消息，坐标仍是 {a}。')
         else:
-            print(format_round(current, rounds[current], title=f'第 {current} 轮（最新一轮）'))
-    elif args.round is not None:
-        if args.round in rounds:
-            print(format_round(args.round, rounds[args.round]))
-        else:
-            print(f'第 {args.round} 轮还没有任何发言。')
+            for number, speaker, stamp, content in newer:
+                print('\n'.join(format_message(number, speaker, stamp, content)))
+            print(f'坐标：{newer[-1][0]}')
     else:
-        print_status(text, rounds)
+        print_status(text, entries)
 
 
 if __name__ == '__main__':

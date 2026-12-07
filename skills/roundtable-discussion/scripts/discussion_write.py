@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""讨论文件的写入脚本：建文件、追加一条发言、追加会议总结。
+"""消息流的写入脚本：建文件、追加一条消息、调整上限、追加会议总结。
 
-讨论文件（discussion-<议题>.md）里一行就是一条发言：
+消息流（discussion-<议题>.md）一行一条消息，编号就是坐标：
 
-    - **[R2 | 2号 | 2026-12-06 14:02:11]** 发言内容……
+    - **[#42 | 2号 | 2026-12-07 14:02:11]** 消息内容……
 
 用法：
-    python discussion_write.py --file F --init --topic "议题" [--participants "名单"]
-    python discussion_write.py --file F --round N --speaker 几号 --stdin
-    python discussion_write.py --file F --summary --by 几号 --stdin
+    python discussion_write.py --file F --init --topic "议题" --participants "名单" --max N
+    python discussion_write.py --file F --speaker 几号 --stdin          （追加一条消息）
+    python discussion_write.py --file F --raise-cap N                   （调大总条数上限）
+    python discussion_write.py --file F --summary --by 几号 --stdin     （追加会议总结）
 
-写发言时脚本会把关，不满足就拒绝（退出码 2，文件一个字都不动）：
-    * 轮次不能倒退，也不能跳轮：文件里最新的是第 k 轮时，只能写第 k 轮或第 k+1 轮。
-    * 每人每轮只能写一次。
+脚本会把关，不满足就拒绝（退出码 2，文件一个字都不动）：
+    * 总条数不能超过上限：达到 --max 后拒绝写入，提示参会者向会议员回报。
+    * --raise-cap 只能调大，不能调小。
 
 退出码：0 成功；2 被规则拒绝或参数不对；1 其它错误（文件读写等）。
 """
@@ -25,17 +26,18 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 
-# 一条发言固定占一行，格式固定，读取脚本靠这个格式认出每条发言
+# 一条消息固定占一行，格式固定，读取脚本靠这个格式认出每条消息
 ENTRY_RE = re.compile(
-    r'^- \*\*\[R(\d+) \| ([^|\]\n]+?) \| (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\*\* (.*)$'
+    r'^- \*\*\[#(\d+) \| ([^|\]\n]+?) \| (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\*\* (.*)$'
 )
-SUMMARY_START_RE = re.compile(r'^<!-- summary:after-round=(\d+) -->$')
+SUMMARY_START_RE = re.compile(r'^<!-- summary:after-count=(\d+) -->$')
 SUMMARY_END = '<!-- /summary -->'
+CAP_RE = re.compile(r'^- 总条数上限：(\d+)$', re.M)
 LOCK_TIMEOUT = 30  # 等锁最多等多少秒
 
 
 class Rejected(Exception):
-    """违反讨论规则，拒绝写入。"""
+    """违反规则，拒绝写入。"""
 
 
 class Parser(argparse.ArgumentParser):
@@ -65,7 +67,7 @@ def now():
 
 
 def one_line(text, sep='<br>'):
-    """压成一行。发言里的换行变成 <br>（用 Markdown 看时会还原成换行）。"""
+    """压成一行。消息里的换行变成 <br>（用 Markdown 看时会还原成换行）。"""
     return re.sub(r'\s*[\r\n]+\s*', sep, text.strip())
 
 
@@ -87,9 +89,9 @@ def append_text(path, text):
 
 
 def parse(text):
-    """解析出全部发言：[(轮次, 发言者, 时间, 内容), ...]，按文件里的先后顺序。
+    """解析出全部消息：[(编号, 发言者, 时间, 内容), ...]，按文件里的先后顺序。
 
-    会议总结块里的行不算发言，免得汇报员引用某条发言的原文时被当成新发言。
+    会议总结块里的行不算消息，免得总结引用某条消息原文时被当成新消息。
     """
     entries = []
     in_summary = False
@@ -107,13 +109,17 @@ def parse(text):
     return entries
 
 
+def parse_cap(text):
+    m = CAP_RE.search(text)
+    return int(m.group(1)) if m else None
+
+
 @contextmanager
 def exclusive_lock(path, timeout=LOCK_TIMEOUT):
-    """给讨论文件加独占锁。锁的是旁边的 .lock 文件，所以别人照常读讨论文件。
+    """给消息流文件加独占锁。锁的是旁边的 .lock 文件，所以别人照常读文件。
 
     用操作系统自带的文件锁：进程哪怕被杀，锁也会自动释放，不会把会议卡死。
-    没有这把锁，几个 agent 同时写时"查轮次、查是否发过言、追加"会被插队，
-    每人每轮一次的规则就守不住了。
+    没有这把锁，几个 agent 同时写时"查编号、查上限、追加"会被插队，编号就会乱。
     """
     f = open(path + '.lock', 'a+b')
     locked = False
@@ -132,7 +138,7 @@ def exclusive_lock(path, timeout=LOCK_TIMEOUT):
                 break
             except OSError:
                 if time.monotonic() >= deadline:
-                    raise RuntimeError(f'讨论文件正被别人占着，等了 {timeout} 秒也没拿到：{path}')
+                    raise RuntimeError(f'消息流正被别人占着，等了 {timeout} 秒也没拿到：{path}')
                 time.sleep(0.05)
         yield
     finally:
@@ -161,14 +167,14 @@ def check_name(name, what):
     name = (name or '').strip()
     if not name:
         raise ValueError(f'{what}不能为空')
-    # 名字要原样放进 [R轮 | 名字 | 时间]，这几个字符会搅乱格式
+    # 名字要原样放进 [#42 | 名字 | 时间]，这几个字符会搅乱格式
     if len(name) > 40 or re.search(r'[|\[\]*\r\n]', name):
         raise ValueError(f'{what}里不能有 | [ ] * 或换行，也不能超过 40 个字符：{name!r}')
     return name
 
 
 def read_content(args, what):
-    """发言/总结内容有三个来源，必须且只能选一个。"""
+    """内容有三个来源，必须且只能选一个。"""
     chosen = [args.stdin, args.content is not None, args.content_file is not None]
     if sum(chosen) != 1:
         raise ValueError(f'{what}三选一：--stdin（配 heredoc）/ --content "文字" / --content-file 路径')
@@ -190,6 +196,8 @@ def read_content(args, what):
 def init_file(args):
     if not (args.topic or '').strip():
         raise ValueError('--init 需要 --topic 写明议题')
+    if args.max is None or args.max < 1:
+        raise ValueError('--init 需要 --max 定总条数上限（正整数），由会议员按议题决定')
     participants = one_line(args.participants, sep=' ') if args.participants else ''
     with exclusive_lock(args.file):
         if read_text(args.file).strip():
@@ -202,51 +210,56 @@ def init_file(args):
         ]
         if participants:
             head.append(f'- 参与者：{participants}')
-        head += ['', '## 发言记录', '']
+        head += [f'- 总条数上限：{args.max}', '', '## 消息流', '']
         append_text(args.file, '\n'.join(head))
-    print(f'已建讨论文件：{args.file}')
+    print(f'已建消息流文件：{args.file}（总条数上限 {args.max}）')
 
 
-def write_turn(args):
-    if args.round is None or not args.speaker:
-        raise ValueError('写发言需要 --round（第几轮）和 --speaker（发言者的编号，如 2号）')
-    if args.round < 1:
-        raise ValueError('--round 从 1 开始')
+def write_message(args):
+    if not args.speaker:
+        raise ValueError('写消息需要 --speaker（发言者编号，如 2号）')
     speaker = check_name(args.speaker, '发言者编号')
-    body = one_line(read_content(args, '发言内容'))
+    body = one_line(read_content(args, '消息内容'))
 
     with exclusive_lock(args.file):
         text = read_text(args.file)
         entries = parse(text)
-        current = max((e[0] for e in entries), default=0)
+        cap = parse_cap(text)
+        nxt = (entries[-1][0] + 1) if entries else 1
 
-        # 规则一：轮次只能往前走，最多往前走一轮
-        if not current <= args.round <= current + 1:
-            if current == 0:
-                raise Rejected('讨论里还没有任何发言，只能写第 1 轮。')
-            if args.round < current:
-                raise Rejected(
-                    f'第 {args.round} 轮已经过去了（现在是第 {current} 轮），'
-                    f'只能写第 {current} 或第 {current + 1} 轮。'
-                )
+        if cap is not None and nxt > cap:
             raise Rejected(
-                f'现在才是第 {current} 轮，不能直接跳到第 {args.round} 轮；'
-                f'只能写第 {current} 或第 {current + 1} 轮。'
+                f'已达总条数上限 {cap}（现有 {len(entries)} 条）。'
+                f'请不要再写，向会议员回报"已达上限"后收尾。'
             )
-        # 规则二：每人每轮只写一次
-        spoken = [e for e in entries if e[0] == args.round]
-        if any(e[1] == speaker for e in spoken):
-            raise Rejected(f'「{speaker}」在第 {args.round} 轮已经发过言了，每人每轮只能写一次。')
 
-        # 文件不存在就顺手建一个只有标题的；末尾缺换行就补一个，保证新发言另起一行
+        # 文件不存在就顺手建一个只有标题的；末尾缺换行就补一个，保证新消息另起一行
         lead = '\n' if text and not text.endswith('\n') else ''
         if not text:
-            lead = f'# 讨论记录\n\n- 开始时间：{now()}\n\n## 发言记录\n\n'
+            lead = f'# 讨论记录\n\n- 开始时间：{now()}\n\n## 消息流\n\n'
         elif text.endswith(SUMMARY_END + '\n'):
             lead = '\n'  # 接在会议总结后面写，中间空一行
-        append_text(args.file, f'{lead}- **[R{args.round} | {speaker} | {now()}]** {body}\n')
+        append_text(args.file, f'{lead}- **[#{nxt} | {speaker} | {now()}]** {body}\n')
 
-    print(f'已写入：第 {args.round} 轮 · {speaker}（本轮第 {len(spoken) + 1} 条发言）')
+    print(f'已写入 #{nxt} · {speaker}')
+
+
+def raise_cap(args):
+    if args.raise_cap is None or args.raise_cap < 1:
+        raise ValueError('--raise-cap 需要一个正整数')
+    with exclusive_lock(args.file):
+        text = read_text(args.file)
+        if not text.strip():
+            raise Rejected(f'{args.file} 还没建，先用 --init。')
+        old = parse_cap(text)
+        if old is None:
+            raise Rejected('文件里没有总条数上限行，可能是旧版格式。')
+        if args.raise_cap <= old:
+            raise Rejected(f'上限只能调大：现在是 {old}，不能改成 {args.raise_cap}。')
+        new_text = CAP_RE.sub(f'- 总条数上限：{args.raise_cap}', text, count=1)
+        with open(args.file, 'w', encoding='utf-8', newline='') as f:
+            f.write(new_text)
+    print(f'总条数上限：{old} → {args.raise_cap}')
 
 
 def write_summary(args):
@@ -256,29 +269,30 @@ def write_summary(args):
         raise ValueError(f'会议总结里不能包含结束标记 {SUMMARY_END}')
 
     with exclusive_lock(args.file):
-        current = max((e[0] for e in parse(read_text(args.file))), default=0)
+        count = len(parse(read_text(args.file)))
         append_text(
             args.file,
-            f'\n<!-- summary:after-round={current} -->\n'
-            f'## 会议总结（截至第 {current} 轮 · 汇报人：{by} · {now()}）\n\n'
+            f'\n<!-- summary:after-count={count} -->\n'
+            f'## 会议总结（截至 #{count} · 写总结的人：{by} · {now()}）\n\n'
             f'{content.strip()}\n\n'
             f'{SUMMARY_END}\n',
         )
-    print(f'会议总结已写入（截至第 {current} 轮 · 汇报人：{by}）')
+    print(f'会议总结已写入（截至 #{count} · 写总结的人：{by}）')
 
 
 def build_parser():
     p = Parser(
-        description='讨论文件的写入脚本：建文件、追加一条发言、追加会议总结。'
-                    '不带 --init / --summary 就是写一条发言。'
+        description='消息流的写入脚本：建文件、追加一条消息、调整上限、追加会议总结。'
+                    '不带 --init / --raise-cap / --summary 就是追加一条消息。'
     )
-    p.add_argument('--file', required=True, help='讨论文件路径，如 discussion-2030.md')
+    p.add_argument('--file', required=True, help='消息流文件路径，如 discussion-2030.md')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--init', action='store_true', help='开会前建文件，写上开头信息')
+    mode.add_argument('--raise-cap', type=int, metavar='N', help='把总条数上限调大到 N（只能调大）')
     mode.add_argument('--summary', action='store_true', help='追加一份会议总结')
     p.add_argument('--topic', help='--init 时：议题')
     p.add_argument('--participants', help='--init 时：参与者名单，可省略')
-    p.add_argument('--round', type=int, help='这是第几轮（从 1 开始）')
+    p.add_argument('--max', type=int, help='--init 时：总条数上限，由会议员决定')
     p.add_argument('--speaker', help='发言者的编号，如 2号')
     p.add_argument('--by', help='--summary 时：写总结的人的编号，如 3号')
     source = p.add_mutually_exclusive_group()
@@ -295,10 +309,12 @@ def main():
         check_dir(args.file)
         if args.init:
             init_file(args)
+        elif args.raise_cap is not None:
+            raise_cap(args)
         elif args.summary:
             write_summary(args)
         else:
-            write_turn(args)
+            write_message(args)
     except Rejected as e:
         print(f'拒绝写入：{e}', file=sys.stderr)
         sys.exit(2)
