@@ -195,7 +195,7 @@ def init_file(args):
         if read_text(args.file).strip():
             raise Rejected(f'{args.file} 已经有内容了，不能重复初始化；要重开一场请换个文件名。')
         head = [
-            '# 无领导小组讨论记录',
+            '# 讨论记录',
             '',
             f'- 议题：{one_line(args.topic, sep=" ")}',
             f'- 开始时间：{now()}',
@@ -241,7 +241,7 @@ def write_turn(args):
         # 文件不存在就顺手建一个只有标题的；末尾缺换行就补一个，保证新发言另起一行
         lead = '\n' if text and not text.endswith('\n') else ''
         if not text:
-            lead = f'# 无领导小组讨论记录\n\n- 开始时间：{now()}\n\n## 发言记录\n\n'
+            lead = f'# 讨论记录\n\n- 开始时间：{now()}\n\n## 发言记录\n\n'
         elif text.endswith(SUMMARY_END + '\n'):
             lead = '\n'  # 接在会议总结后面写，中间空一行
         append_text(args.file, f'{lead}- **[R{args.round} | {speaker} | {now()}]** {body}\n')
